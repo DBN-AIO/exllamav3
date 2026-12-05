@@ -417,6 +417,27 @@ class Model(Model_TPMixin, Model_LSMixin):
 
 
     @torch.inference_mode
+    def lm_head_topk(self, state: torch.Tensor, k: int, scale: float = 1.0, softcap: float = 0.0):
+        """
+        DFLASH2-TP-PATCH (2026-10-08): the k best tokens per position from a hidden state through this
+        model's LM head, as (scores float [..., k], ids long [..., k]), unsorted, the vocabulary cropped to
+        the unpadded size. Scores are logit * scale, softcapped when softcap > 0 (both monotonic, so applying
+        them after the selection is exact). Layer-split and tensor-parallel; DFlash2's selector consumes it.
+        """
+        if self.loaded_tp:
+            values, ids = self.tp_dispatch_lm_head_topk(state, k)
+        else:
+            lm = self.modules[self.logit_layer_idx]
+            logits = lm.forward(lm.prepare_for_device(state, {}), {})
+            logits = logits[..., :self.config.vocab_size].float()
+            values, ids = torch.topk(logits, k, dim = -1, sorted = False)
+        values = values.float() * scale
+        if softcap > 0.0:
+            values = torch.tanh(values / softcap) * softcap
+        return values, ids
+
+
+    @torch.inference_mode
     def forward(self, input_ids: torch.Tensor, params: dict | None = None):
         """
         Run a normal model forward pass for generation or verification.

@@ -364,6 +364,66 @@ def mp_model_forward_lm_head_argmax(
     return (out_v, out_i) if device == output_device else None
 
 
+def mp_model_forward_lm_head_topk(
+    local_context: dict,
+    shared_input: dict,
+    params: dict,
+    offset: int,
+    gather_devices: list[int] | None,
+    ldims: list[int] | None,
+    vocab_size: int,
+    k: int,
+):
+    """
+    DFLASH2-TP-PATCH (2026-10-08): the top-k twin of mp_model_forward_lm_head_argmax. Each device holding a
+    non-empty LM-head slice returns its shard's k best (value, global index) per position, padding columns
+    past the vocabulary cropped exactly as the argmax does; the slices are gathered to the output device,
+    which keeps the k best of the union (ExLlamaTP.tp_dispatch_lm_head_topk). Values travel as float32 from
+    EVERY rank, participating or not: pg_gather_small computes each rank's offsets from its own element size,
+    so all ranks must agree. scale/softcap are monotonic and applied by the caller after the merge.
+    """
+    consumer = local_context["inf_consumer"]
+    device = local_context["device"]
+    output_device = local_context["output_device"]
+    backend = local_context["backend"]
+
+    x = consumer.recv(shared_input)
+
+    if offset >= 0:
+        module = local_context["logits_module"]
+        x = module.prepare_for_device(x, params)
+        x = module.forward(x, params)
+        if vocab_size >= 0 and offset + x.shape[-1] > vocab_size:
+            x = x[..., :max(0, vocab_size - offset)]
+        kk = min(k, x.shape[-1])
+        v = torch.full((*x.shape[:-1], k), -float("inf"), dtype = torch.float, device = x.device)
+        i = torch.zeros((*x.shape[:-1], k), dtype = torch.long, device = x.device)
+        if kk > 0:
+            tv, ti = torch.topk(x, kk, dim = -1, sorted = False)
+            v[..., :kk] = tv.float()
+            i[..., :kk] = ti + offset
+    else:
+        v = torch.empty((*x.shape[:-1], 0), dtype = torch.float, device = x.device)
+        i = torch.empty((*x.shape[:-1], 0), dtype = torch.long, device = x.device)
+
+    if gather_devices is None:
+        return v, i
+
+    v = v.contiguous()
+    i = i.contiguous()
+    if device == output_device:
+        out_v = torch.empty((*v.shape[:-1], sum(ldims)), dtype = torch.float, device = v.device)
+        out_i = torch.empty((*i.shape[:-1], sum(ldims)), dtype = torch.long, device = i.device)
+    else:
+        out_v = None
+        out_i = None
+
+    backend.gather_small(v, out_v, gather_devices, output_device, ldims)
+    backend.gather_small(i, out_i, gather_devices, output_device, ldims)
+
+    return (out_v, out_i) if device == output_device else None
+
+
 # def mp_model_forward_lm_head_argmax_old(
 #     local_context: dict,
 #     shared_input: dict,

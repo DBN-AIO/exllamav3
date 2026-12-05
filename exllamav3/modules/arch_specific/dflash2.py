@@ -366,12 +366,36 @@ class DFlash2Selector(Module):
             if softcap > 0.0:
                 logits = torch.tanh(logits / softcap) * softcap
             unary, cands = torch.topk(logits, self.top_k, dim = -1, sorted = False)
+        return self._walk_from_topk(gate, unary, cands, anchor_ids, return_confidence, cuda)
+
+
+    def walk_topk(
+        self,
+        hidden: torch.Tensor,
+        unary: torch.Tensor,
+        cands: torch.Tensor,
+        anchor_ids: torch.Tensor,
+        return_confidence: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """DFLASH2-TP-PATCH (2026-10-08): walk_block() from an already selected top-k -- scores [b, rows, k]
+        (scaled/softcapped logits) and candidate ids [b, rows, k] -- for a target whose LM head is sharded
+        across GPUs (Model.lm_head_topk merges the shards' top-k exactly). Same gate, same walk kernel."""
+        gate = self.hidden_proj.forward(hidden.half().contiguous(), params = {})
+        anchor_ids = anchor_ids.long()
+        cuda = ext.HAS_DFLASH2 and hidden.is_cuda and self.pred_codebook.dtype in (torch.half, torch.bfloat16)
+        unary = unary.to(hidden.device)
+        cands = cands.to(hidden.device)
+        return self._walk_from_topk(gate, unary, cands, anchor_ids, return_confidence, cuda)
+
+
+    def _walk_from_topk(self, gate, unary, cands, anchor_ids, return_confidence, cuda):
+        bsz, rows = unary.shape[:2]
         if cuda:
-            out = torch.empty((bsz, rows + 1), dtype = torch.long, device = hidden.device)
-            conf = torch.empty((bsz, rows + 1), dtype = torch.float, device = hidden.device) if return_confidence else None
+            out = torch.empty((bsz, rows + 1), dtype = torch.long, device = gate.device)
+            conf = torch.empty((bsz, rows + 1), dtype = torch.float, device = gate.device) if return_confidence else None
             ext.dflash2_selector_walk(
                 unary.float().contiguous(), cands.long().contiguous(), gate.contiguous(),
-                self.pred_codebook, self.succ_codebook, anchor_ids.to(hidden.device, non_blocking = anchor_ids.is_pinned()).contiguous(), out, conf,
+                self.pred_codebook, self.succ_codebook, anchor_ids.to(gate.device, non_blocking = anchor_ids.is_pinned()).contiguous(), out, conf,
             )
             return out, conf
         return self._walk_torch(unary.float(), cands.long(), gate.float(), anchor_ids, return_confidence)
