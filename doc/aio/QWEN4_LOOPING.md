@@ -82,4 +82,16 @@ layer map, the adapter math and the adapter file loading.
 | T=2 | 98 tok/s | 0.71 | ~15,100 tok/s |
 | T=3 | 76 tok/s | 0.55 | ~11,600 tok/s |
 
-Quality on our coding exam (T=3 vs stock): being measured; this section will be updated.
+### Quality on our 20-task coding exam (4.0 bpw EXL3, one RTX 3090)
+
+| | Passed | First try | Minutes |
+|---|---|---|---|
+| stock | 17 / 20 | 13 | 30 |
+| looped, T=3 | 14 / 20 (3 of the 6 misses were harness errors, not model failures) | 12 | 64 |
+
+On our exam, looping at T=3 did **not** improve results on this 4-bit EXL3 model and took about twice as long. Strata's
+own loop option on its own build showed the same picture (16/20 vs 17/20, 2.3x slower). The published gains were
+measured on an FP8 model with different benchmarks (LiveCodeBench, AIME); quantization to 4 bits may remove the small
+improvement the adapter adds (about 0.0075 nats of validation loss). Our exam may also be too easy to show it: every
+Qwen4 build we tried scores 17/20. We plan to re-test on a harder problem set and at higher bits per weight; until
+then, treat looping on quantized EXL3 models as experimental.

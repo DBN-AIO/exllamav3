@@ -84,7 +84,7 @@ Reading the table: on one card, ExLlamaV3 is faster for a single request, llama.
 
 ## Looped recurrent depth for Qwen4 (branch `aio/qwen4-loop`)
 
-Runs Qwen4-35B-A3B's middle layers (12-27) two or three times per token with the published 22.8 MB loop adapter (method and adapter by Jason Titus, MIT). It works and is tested: with an all-zero adapter, 2 and 3 passes reproduce stock logits exactly, and loop off is bit-identical to stock. Speed on one RTX 3090: 0.71x (2 passes), 0.55x (3 passes). Whether it improves answer quality on quantized EXL3 models is being measured.
+Runs Qwen4-35B-A3B's middle layers (12-27) two or three times per token with the published 22.8 MB loop adapter (method and adapter by Jason Titus, MIT). It works and is tested: with an all-zero adapter, 2 and 3 passes reproduce stock logits exactly, and loop off is bit-identical to stock. Speed on one RTX 3090: 0.71x (2 passes), 0.55x (3 passes). On our coding exam it did not improve a 4-bit EXL3 model (14/20 vs 17/20, 2x slower); see the guide.
 
 Setup, limits and results: **[doc/aio/QWEN4_LOOPING.md](doc/aio/QWEN4_LOOPING.md)**.
 
