@@ -1,3 +1,7 @@
+> **This is DBN-AIO's fork of [turboderp-org/exllamav3](https://github.com/turboderp-org/exllamav3).**
+> The upstream code is unchanged on this branch. Our patch branches, notes and measured results are in [AIO_FORK.md](AIO_FORK.md).
+> All credit for ExLlamaV3 goes to turboderp and its contributors (MIT license).
+
 
 <p align="center">
   <img src="doc/logo.png" width="640" alt="Llama 3.1 8B Instruct quantization benchmark across bits per weight">
