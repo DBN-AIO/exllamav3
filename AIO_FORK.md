@@ -63,6 +63,9 @@ Status: carried as a single commit on v1.6.7. It has not been sent upstream.
 
 ## Qwen4-35B-A3B results with ExLlamaV3 1.7.0
 
+Full setup guide (install, converting, TabbyAPI config, quirks): **[doc/aio/QWEN4_SETUP.md](doc/aio/QWEN4_SETUP.md)**.
+
+
 Measured with ExLlamaV3 1.7.0 on one RTX 3090 (24 GB), with the model quantized to 4.0 bits per weight (EXL3) and a Q8 cache of 131,072 tokens.
 
 | Load | ExLlamaV3 4.0 bpw (tokens/s) | llama.cpp UD-IQ4_XS (tokens/s) |
@@ -79,15 +82,11 @@ Measured with ExLlamaV3 1.7.0 on one RTX 3090 (24 GB), with the model quantized 
 
 Reading the table: on one card, ExLlamaV3 is faster for a single request, llama.cpp is faster when several requests run at once, and the two pass the same number of coding tasks. These are our numbers on our setup; yours will differ with the card, driver, prompt mix and settings.
 
-## Work in progress: looped recurrent depth for Qwen4
+## Looped recurrent depth for Qwen4 (branch `aio/qwen4-loop`)
 
-Idea: run a block of the model's middle layers more than once for each token. That adds depth, and so possibly quality, without adding weights. The idea comes from [this write-up on looped Qwen4-35B recurrent depth](https://blog.tiltastech.com/projects/looped-qwen4-35b-recurrent-depth/) (MIT license).
+Runs Qwen4-35B-A3B's middle layers (12-27) two or three times per token with the published 22.8 MB loop adapter (method and adapter by Jason Titus, MIT). It works and is tested: with an all-zero adapter, 2 and 3 passes reproduce stock logits exactly, and loop off is bit-identical to stock. Speed on one RTX 3090: 0.71x (2 passes), 0.55x (3 passes). Whether it improves answer quality on quantized EXL3 models is being measured.
 
-ExLlamaV3 already has the parts we need. `--layer_map` lets you list layers and ranges to run, and repeat some of them (for example `0..15,11..31` runs layers 11 to 15 twice). Each pass through a repeated layer has its own cache, so the passes do not overwrite each other.
-
-Branch: `aio/qwen4-loop` (not published yet).
-
-Status: **not usable yet.** We have not shown that looping improves the quality of Qwen4 here, and we do not recommend it for any real use. Do not build on it.
+Setup, limits and results: **[doc/aio/QWEN4_LOOPING.md](doc/aio/QWEN4_LOOPING.md)**.
 
 ## Moving a patch to a new release
 
