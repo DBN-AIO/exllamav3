@@ -105,7 +105,9 @@ class Model(Model_TPMixin, Model_LSMixin):
 
     def get_layer_instances(self, layer_idx):
         layer_map = self.layer_map()
-        if not layer_map:
+        if not layer_map or layer_idx < 0:
+            # Modules with a negative index (e.g. PLE layers) are attached to the following block: they run
+            # once, in their original position, and keep a single state instance
             return [(layer_idx, 0)]
         return [
             (layer_idx, instance)
@@ -116,7 +118,7 @@ class Model(Model_TPMixin, Model_LSMixin):
     def num_unmapped_layers(self):
         indices = set()
         for m in self.modules:
-            if m.layer_idx is not None:
+            if m.layer_idx is not None and m.layer_idx >= 0:
                 assert m.layer_idx not in indices
                 indices.add(m.layer_idx)
         assert len(indices) == max(indices) + 1
@@ -144,42 +146,56 @@ class Model(Model_TPMixin, Model_LSMixin):
             self.last_kv_module_idx_instance = (self.last_kv_module_idx, 0)
             return
 
-        # Isolate and enumerate indexed layers
+        # Isolate and enumerate indexed layers. Modules with a negative layer_idx (PLE layers) are not
+        # layers of the map: they stay attached to the block that follows them and run once, before its
+        # first instance
         prolog = []
         inner = []
         epilog = []
+        attached = {}
+        pending = []
         for m in self.modules:
             if m.layer_idx is None:
+                assert not pending, "Attached module is not followed by a layer"
                 if not inner:
                     prolog.append(m)
                 else:
                     epilog.append(m)
+            elif m.layer_idx < 0:
+                assert not epilog, "Inner layers are not consecutive"
+                pending.append(m)
             else:
                 assert len(inner) == m.layer_idx, "Inner layers are not in order"
                 assert not epilog, "Inner layers are not consecutive"
+                if pending:
+                    attached[m.layer_idx] = pending
+                    pending = []
                 inner.append(m)
+        assert not pending, "Attached module is not followed by a layer"
 
-        # Compile relayered list
+        # Compile relayered list. The index in each entry is the module's index in self.modules, as in
+        # the unmapped case
+        position = {id(m): i for i, m in enumerate(self.modules)}
         relayered = []
         inner_count = [0] * len(inner)
-        offset = 0
-        for idx, m in enumerate(prolog):
-            relayered.append((m, 0, idx + offset))
-        offset = len(prolog)
+        for m in prolog:
+            relayered.append((m, 0, position[id(m)]))
         for idx in layer_map:
-            relayered.append((inner[idx], inner_count[idx], idx + offset))
+            if inner_count[idx] == 0:
+                for a in attached.get(idx, []):
+                    relayered.append((a, 0, position[id(a)]))
+            relayered.append((inner[idx], inner_count[idx], position[id(inner[idx])]))
             inner_count[idx] += 1
-        offset = len(prolog) + len(inner)
-        for idx, m in enumerate(epilog):
-            relayered.append((m, 0, idx + offset))
+        for m in epilog:
+            relayered.append((m, 0, position[id(m)]))
 
         self.fwd_modules = relayered
         if self.last_kv_module_idx is not None:
             # (a prefill may end on a module after the mapped layers, which has the one instance)
-            i = self.last_kv_module_idx - len(prolog)
+            i = self.modules[self.last_kv_module_idx].layer_idx
             self.last_kv_module_idx_instance = (
                 self.last_kv_module_idx,
-                inner_count[i] - 1 if i < len(inner) else 0
+                inner_count[i] - 1 if (i is not None and 0 <= i < len(inner)) else 0
             )
 
 
