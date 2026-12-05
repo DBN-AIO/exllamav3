@@ -407,6 +407,68 @@ class Model_TPMixin:
         return argmax
 
 
+    def tp_dispatch_lm_head_topk(self, state, k: int):
+        """
+        DFLASH2-TP-PATCH (2026-10-08): top-k over the tensor-parallel sharded LM head, the twin of
+        tp_dispatch_lm_head_argmax (same dispatch order, same shard bookkeeping). Returns (values, ids), each
+        (..., k) on the output device; values are the raw head logits (float), ids global vocabulary indices.
+        The batch is split so one gather of the int64 ids fits the native backend's 16 KB small buffer.
+        """
+        ad = {}
+        for device in self.active_devices:
+            a, b, _ = self.plan[device]["lm_head"]
+            if b > a:
+                ad[device] = a
+        vocab = self.config.vocab_size
+
+        lead = state.shape[:-1]
+        flat = state.reshape(-1, 1, state.shape[-1])
+        n_slices = max(1, len(ad))
+        per_row = k * n_slices * 8
+        chunk = max(1, 12 * 1024 // per_row)
+        out_v, out_i = [], []
+        for c0 in range(0, flat.shape[0], chunk):
+            part = flat[c0:c0 + chunk].contiguous()
+            x = self.tp_producer.send(part)
+            args = (x, {})
+            if len(ad) == 1 and self.tp_output_device in ad:
+                v, i = self.tp_worker_dispatch_single(
+                    self.tp_output_device,
+                    mp_model_forward_lm_head_topk,
+                    args + (ad[self.tp_output_device], None, None, vocab, k)
+                )
+                out_v.append(v.float())
+                out_i.append(i)
+                continue
+
+            gd = sorted(set(ad.keys()) | {self.tp_output_device})
+            ldims = [k if d in ad else 0 for d in gd]
+            dispatched = []
+            for device in self.active_devices:
+                if device in gd:
+                    self.tp_worker_dispatch(
+                        device,
+                        mp_model_forward_lm_head_topk,
+                        args + (ad.get(device, -1), gd, ldims, vocab, k)
+                    )
+                    dispatched.append(device)
+            results = []
+            for device in dispatched:
+                r = self.tp_worker_result(device)
+                if r is not None:
+                    results.append((device, r))
+            assert len(results) == 1 and results[0][0] == self.tp_output_device, "TP logic error"
+            all_v, all_i = results[0][1]
+            all_v = all_v.float()
+            # The union of every shard's k best holds the global k best; keep those
+            top_v, sel = torch.topk(all_v, k, dim = -1, sorted = False)
+            out_v.append(top_v)
+            out_i.append(all_i.gather(-1, sel))
+        values = torch.cat(out_v, dim = 0).reshape(*lead, k)
+        ids = torch.cat(out_i, dim = 0).reshape(*lead, k)
+        return values, ids
+
+
     # def tp_dispatch_lm_head_argmax_old(self, args):
     #     ad = []
     #     for device in self.active_devices:

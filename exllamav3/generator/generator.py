@@ -864,6 +864,20 @@ class Generator:
 
         # The diffusion drafter always runs at its fixed block size, dynamic window truncates the drafted block
         window = self.num_draft_tokens
+        # DFLASH2-TP-PATCH (2026-10-08): context-aware verify window. Verifying a drafted position costs
+        # attention over the whole cache, and acceptance falls at long context, so past a context length
+        # the full block costs more than it returns. Measured on a 2x RTX 3090 pair (Qwen3.8-27B 5.0bpw,
+        # tensor parallel): 7 tokens beat 4 at an 88K prompt (112/119 vs 107/110 tok/s write/edit) and
+        # 4 beat 7 at 131K (92 vs 72). EXL3_DFLASH_LONGCTX_TOKENS (default 100000; 0 = off) and
+        # EXL3_DFLASH_LONGCTX_WINDOW (default 4) set the rule. The drafter itself still runs its full block.
+        import os as _os
+        _lt = int(_os.environ.get("EXL3_DFLASH_LONGCTX_TOKENS", "100000") or 0)
+        _lw = int(_os.environ.get("EXL3_DFLASH_LONGCTX_WINDOW", "4") or 0)
+        if _lt > 0 and 0 < _lw < window:
+            _longest = max((seq.kv_position for job in self.active_jobs if job.is_prefill_done()
+                            for seq in job.sequences), default = 0)
+            if _longest >= _lt:
+                window = _lw
 
         # Create block index table for batch
         max_pages_batch = (max_seq_len + PAGE_SIZE - 1) // PAGE_SIZE

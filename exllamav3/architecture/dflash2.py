@@ -226,7 +226,9 @@ class DFlash2Model(Model):
 
 
     def attach_to(self, target):
-        if target.loaded_tp:
+        # DFLASH2-TP-PATCH (2026-10-08): a tensor-parallel target is served through Model.lm_head_topk
+        # (the shards' top-k merged exactly); 1.6.0 refused it here ("the selector needs top-k logits")
+        if target.loaded_tp and not hasattr(target, "lm_head_topk"):
             raise NotImplementedError(
                 "DFlash2 does not support tensor-parallel targets because the selector needs top-k logits"
             )
@@ -272,6 +274,24 @@ class DFlash2Model(Model):
         anchor. The selector is greedy; sampling remains lossless because the
         target verifier still samples normally and accepts only exact matches."""
         target = self.attached_model()
+        if target.loaded_tp:
+            # DFLASH2-TP-PATCH (2026-10-08): the head is sharded across the TP workers; take the merged
+            # top-k for rows 1.. (row 0 is the anchor) and walk from it, exactly as walk_block would
+            dev = self.selector.device
+            anchor = get_for_device(params, "dflash2_anchor_ids", dev)[:, -1]
+            export_conf = params.get("export_draft_conf", False)
+            rows = state[:, 1:].half()
+            unary, cands = target.lm_head_topk(
+                rows.contiguous(), self.selector.top_k,
+                scale = self.config.output_multiplier,
+                softcap = self.config.final_logit_softcapping,
+            )
+            out, confidence = self.selector.walk_topk(
+                to_device(rows, dev), unary, cands, anchor, return_confidence = export_conf,
+            )
+            if export_conf:
+                params["draft_conf"] = confidence
+            return out
         lm = target.modules[target.logit_layer_idx]
         logits = lm.prepare_for_device(state.half(), params)
         logits = lm.forward(logits, params)
