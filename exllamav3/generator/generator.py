@@ -1219,6 +1219,15 @@ class Generator:
 
         # The diffusion drafter always runs at its fixed block size, dynamic window truncates the drafted block
         window = self.num_draft_tokens
+        # DFLASH2-LONGCTX-PATCH (2026-10-19): context-aware verify window (our patch kit).
+        import os as _os
+        _lt = int(_os.environ.get("EXL3_DFLASH_LONGCTX_TOKENS", "100000") or 0)
+        _lw = int(_os.environ.get("EXL3_DFLASH_LONGCTX_WINDOW", "4") or 0)
+        if _lt > 0 and 0 < _lw < window:
+            _longest = max((seq.kv_position for job in self.active_jobs if job.is_prefill_done()
+                            for seq in job.sequences), default = 0)
+            if _longest >= _lt:
+                window = _lw
 
         # Create block index table for batch
         max_pages_batch = (max_seq_len + PAGE_SIZE - 1) // PAGE_SIZE
