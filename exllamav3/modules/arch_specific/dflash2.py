@@ -412,3 +412,179 @@ class DFlash2Selector(Module):
             confidence.append(score)
         out = torch.stack(path, dim = 1)
         return out, (torch.stack(confidence, dim = 1) if return_confidence else None)
+
+
+# DSPINE-PATCH: bridge math (pure torch; CPU-testable). Reconciled against Tencent/DSpine, see our DSpine port notes
+import math
+import torch
+import torch.nn.functional as F
+
+DSPINE_TINY = float(torch.finfo(torch.float32).tiny)
+
+
+class DSpineWeights:
+    """The code-bridge tensors of one checkpoint. Shapes (Qwen3.8-27B-DSpine-b16): codebook [V, C], early_read [L-1, C, H],
+    read_last [C, H], write [L, H, R], gate_w [R, C], gate_b [R], pred_gate_w [R, C], prev_w [R, C], norm_w [H]."""
+
+    def __init__(self, codebook, early_read, read_last, write, gate_w, gate_b, pred_gate_w, prev_w, norm_w):
+        self.codebook, self.early_read, self.read_last, self.write = codebook, early_read, read_last, write
+        self.gate_w, self.gate_b, self.pred_gate_w, self.prev_w, self.norm_w = gate_w, gate_b, pred_gate_w, prev_w, norm_w
+        self.layers = write.shape[0]
+        self.code_size = codebook.shape[1]
+        self.rank = write.shape[2]
+        self.hidden = write.shape[1]
+
+
+def dspine_expected_shapes(hidden, vocab, layers, code, rank):
+    return {
+        "codebook": (vocab, code), "early_read_weights": (layers - 1, code, hidden), "read_weight": (code, hidden),
+        "feature_write_weights": (layers, hidden, rank), "gate.weight": (rank, code), "gate.bias": (rank,),
+        "predecessor_gate.weight": (rank, code), "prev.weight": (rank, code),
+    }
+
+
+def dspine_load_weights(get, norm_w, hidden, vocab, layers, code, rank):
+    """get(name) -> tensor for the names of dspine_expected_shapes (checkpoint key minus the `selected_prefix_bridge.` prefix).
+    Refuses a wrong shape; the tensors are kept as shipped (bf16)."""
+    got = {}
+    for name, shape in dspine_expected_shapes(hidden, vocab, layers, code, rank).items():
+        t = get(name)
+        if tuple(t.shape) != tuple(shape):
+            raise ValueError(f"DSpine bridge tensor {name}: expected shape {tuple(shape)}, got {tuple(t.shape)}")
+        got[name] = t
+    if tuple(norm_w.shape) != (hidden,):
+        raise ValueError(f"DSpine norm.weight: expected shape {(hidden,)}, got {tuple(norm_w.shape)}")
+    return DSpineWeights(got["codebook"], got["early_read_weights"], got["read_weight"], got["feature_write_weights"],
+                         got["gate.weight"], got["gate.bias"], got["predecessor_gate.weight"], got["prev.weight"], norm_w)
+
+
+def dspine_read_codes(raw, w, layer, anchors, eps):
+    """raw [B,T,H] residual stream before the write of `layer`; anchors [B] token ids.
+    Returns (rms [B,T] fp32, codes [B,T,C] fp32). Row 0's code is the ANCHOR TOKEN's codebook row (times sqrt(C)), not a read.
+    Note the epsilons sit OUTSIDE the square root: u = x / (rms + eps), code = sqrt(C) * p / (|p| + eps)."""
+    f = raw.float()
+    rms = f.square().mean(-1).clamp_min(DSPINE_TINY).sqrt()
+    u = f / (rms.unsqueeze(-1) + eps)
+    read = w.read_last if layer == w.layers - 1 else w.early_read[layer]
+    proj = u @ read.float().t()
+    codes = math.sqrt(w.code_size) * proj / (proj.norm(dim=-1, keepdim=True) + eps)
+    anchor_code = math.sqrt(w.code_size) * w.codebook[anchors].float()
+    return rms, torch.cat([anchor_code.unsqueeze(1), codes[:, 1:]], dim=1)
+
+
+def dspine_layer_write(raw, layer, w, anchors, eps):
+    """One bridge write. Returns (new residual stream [B,T,H] fp32, rms [B,T], q [B,T,R]).
+    Row t >= 1 receives gate_t * v_{t-1} with gate_t = sigmoid(q_t + s_{t-1} + gate_bias); row 0 receives nothing.
+    The update is scaled by the row's pre-write rms."""
+    f = raw.float()
+    rms, codes = dspine_read_codes(f, w, layer, anchors, eps)
+    q = codes @ w.gate_w.float().t()
+    s = codes @ w.pred_gate_w.float().t()
+    v = codes @ w.prev_w.float().t()
+    gate = torch.sigmoid(q[:, 1:] + s[:, :-1] + w.gate_b.float())
+    msg = torch.cat([torch.zeros_like(q[:, :1]), gate * v[:, :-1]], dim=1)
+    delta = msg @ w.write[layer].float().t()
+    out = torch.cat([f[:, :1], f[:, 1:] + rms[:, 1:].unsqueeze(-1) * delta[:, 1:]], dim=1)
+    return out, rms, q
+
+
+def dspine_topk_ascending(logits, k):
+    """Top-k candidate ids per row, ordered ASCENDING BY TOKEN ID (the reference's lane order; it decides ties)."""
+    ids = torch.topk(logits, k, dim=-1).indices
+    return ids.sort(dim=-1).values
+
+
+def dspine_refine_table(raw, rms, q, anchors, cand, head_rows, w, norm_eps):
+    """The 16 x 16 table of every draft row, from the stash of the LAST layer's write.
+    raw [B,T,H] / rms [B,T] / q [B,T,R]: pre-write state of the last write; cand [B,T-1,K] candidate ids of rows 1..T-1;
+    head_rows [B,T-1,K,H]: the target LM-head row of each candidate. Returns table [B,T-1,K,K] fp32 with
+    table[b,t,j,c] = score of candidate c of row t+1 when the previous row emitted candidate lane j
+    (row 1's predecessor is the anchor for every j). The last write is redone with the exact predecessor code and the
+    result goes through the final RMSNorm (norm_w) before the head, so the entries are true head logits."""
+    B, T, H = raw.shape
+    K = cand.shape[-1]
+    sc = math.sqrt(w.code_size)
+    senders = torch.cat([anchors.view(B, 1, 1).expand(B, 1, K), cand[:, :-1]], dim=1)          # [B,T-1,K]
+    e = sc * w.codebook[senders].float()                                                         # [B,T-1,K,C]
+    gate = torch.sigmoid(q[:, 1:].unsqueeze(2) + e @ w.pred_gate_w.float().t() + w.gate_b.float())
+    msg = gate * (e @ w.prev_w.float().t())                                                      # [B,T-1,K,R]
+    xr = raw[:, 1:].float().unsqueeze(2) + rms[:, 1:].unsqueeze(-1).unsqueeze(-1) * (msg @ w.write[-1].float().t())
+    y = xr / torch.sqrt(xr.square().mean(-1, keepdim=True) + norm_eps) * w.norm_w.float()
+    return torch.einsum("btjh,btch->btjc", y, head_rows.float())
+
+
+def dspine_greedy_chain(table, cand):
+    """Greedy walk: row 1 reads sender lane 0 (all lanes are equal there), every next row reads the lane the previous row
+    picked; argmax ties go to the lowest lane. Returns the chosen token ids [B,T-1]."""
+    B, Tm1 = table.shape[:2]
+    rows = torch.arange(B, device=table.device)
+    sender = torch.zeros(B, dtype=torch.long, device=table.device)
+    out = []
+    for t in range(Tm1):
+        lane = table[rows, t, sender].argmax(dim=-1)
+        out.append(cand[rows, t, lane])
+        sender = lane
+    return torch.stack(out, dim=1)
+
+
+# DSPINE-PATCH: the module that owns the code-bridge tensors (appended after the math above)
+class DSpineBridge(Module):
+    """Owns `selected_prefix_bridge.*` (raw bf16, never quantized) and the draft's final `norm.weight`. Sits at the end of the
+    module list like DFlash2Selector (identity in the walk) so loading, autosplit and compilation account for its tensors.
+    Layer blocks call write() after their own forward; sample_from_state() reads the stash the LAST write leaves in params."""
+
+    def __init__(self, config, key, hidden_size, vocab_size, num_layers, code_size, rank, eps, norm_eps):
+        super().__init__(config, key, None)
+        self.module_name = "DSpineBridge"
+        self.hidden_size, self.vocab_size, self.num_layers = hidden_size, vocab_size, num_layers
+        self.code_size, self.rank, self.eps, self.norm_eps = code_size, rank, eps, norm_eps
+        self.w = None
+        self.caps.update({"x_cpu": True})
+
+    def optimizer_targets(self):
+        return []
+
+    @override
+    def weights_numel(self):
+        H, C, R, L = self.hidden_size, self.code_size, self.rank, self.num_layers
+        return self.vocab_size * C + L * C * H + L * H * R + 3 * R * C + R + H + super().weights_numel()
+
+    def forward(self, x: torch.Tensor, params: dict, out_dtype = None):
+        return to2(x, out_dtype, None)
+
+    @override
+    def load(self, device: torch.device, **kwargs):
+        super().load(device, **kwargs)
+        stc = self.config.stc
+
+        def get(name):
+            return stc.get_tensor(f"{self.key}.{name}", self.device, optional = False, allow_bf16 = True)
+
+        norm_w = stc.get_tensor("norm.weight", self.device, optional = False, allow_bf16 = True)
+        self.w = dspine_load_weights(get, norm_w, self.hidden_size, self.vocab_size, self.num_layers,
+                                     self.code_size, self.rank)
+
+    @override
+    def unload(self):
+        self.w = None
+        super().unload()
+
+    @override
+    def get_tensors(self):
+        t = super().get_tensors()
+        if self.w is not None:
+            w = self.w
+            for name, tensor in (("codebook", w.codebook), ("early_read_weights", w.early_read), ("read_weight", w.read_last),
+                                 ("feature_write_weights", w.write), ("gate.weight", w.gate_w), ("gate.bias", w.gate_b),
+                                 ("predecessor_gate.weight", w.pred_gate_w), ("prev.weight", w.prev_w)):
+                t[f"{self.key}.{name}"] = tensor.contiguous()
+        return t
+
+    def write(self, layer: int, cur: torch.Tensor, params: dict) -> torch.Tensor:
+        """Residual stream after draft layer `layer` -> the stream with that layer's bridge write added. The last layer also
+        leaves (raw, rms, q) in params["dspine_stash"] for the 16 x 16 refinement."""
+        anchors = params["dspine_anchor_ids"].reshape(-1).to(cur.device)
+        out, rms, q = dspine_layer_write(cur, layer, self.w, anchors, self.eps)
+        if layer == self.num_layers - 1:
+            params["dspine_stash"] = {"raw": cur.float(), "rms": rms, "q": q}
+        return out

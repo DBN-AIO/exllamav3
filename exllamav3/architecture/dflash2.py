@@ -380,3 +380,138 @@ class DFlash2Model(Model):
                 tensors.update(config.stc.list_tensors(
                     prefix = f"layers.{idx}.{conv}.base_kernel"))
         return tensors
+
+
+# DSPINE-PATCH: the DSpine drafter (DFlash backbone with causal block attention + code bridge)
+from ..modules import TransformerBlock as _DSpineTransformerBlock
+from ..modules.arch_specific.dflash2 import (
+    DSpineBridge, dspine_topk_ascending, dspine_refine_table, dspine_greedy_chain)
+from ..util.tensor import to2 as _dspine_to2
+from .dflash import DFlashModel
+
+
+class DSpineConfig(DFlashConfig):
+    """tencent/Qwen3.8-27B-DSpine-b16, converted by our DSpine preparation script (which declares this arch string and pins
+    tap_shift). Refuses every DSpine variant the reference serving path refuses."""
+
+    arch_string = "DSpineDraftModel"
+
+    # Reference taps read the OUTPUT of target layer id (same convention as DFlash2). The converter also writes
+    # dflash_config.tap_shift explicitly; sweep {0, 1} on the GPU before any timing (docs/dspine_port_spec.md C.4)
+    tap_shift = 0
+
+    def __init__(self, directory: str, model_classes: dict | None = None, **kwargs):
+        super().__init__(directory, model_classes or {"text": DSpineModel}, **kwargs)
+        bridge = "dflash_config->selected_prefix_code_bridge->"
+        self.bridge_code_size = self.read_cfg(int, bridge + "code_size", no_default)
+        self.bridge_rank = self.read_cfg(int, bridge + "rank", no_default)
+        self.bridge_eps = float(self.read_cfg([float, int], bridge + "eps", no_default))
+        self.head_topk = self.read_cfg(int, [
+            "code_bridge_second_pass->head_topk", "dflash_config->code_bridge_second_pass->head_topk",
+            "dflash_config->selected_prefix_last_write_refine->head_topk"], no_default)
+        assert not self.read_cfg(bool, "dflash_config->selected_prefix_terminal", True), \
+            "DSpine: terminal-enabled code bridges are not supported"
+        assert self.read_cfg(str, "dflash_config->selected_prefix_feature_write_mode", "") == "independent", \
+            "DSpine: only independent learned writes are supported"
+        assert self.read_cfg(bool, "dflash_config->selected_prefix_feature_writes", False), \
+            "DSpine: selected_prefix_feature_writes must be true"
+        assert self.read_cfg(bool, "dflash_config->draft_block_causal", False) and self.is_causal is True, \
+            "DSpine needs causal block attention (draft_block_causal and is_causal)"
+        assert self.read_cfg(str, ["code_bridge_second_pass->mode", "dflash_config->code_bridge_second_pass->mode"], "") \
+            == "serial_table", "DSpine: only the serial_table refinement is supported"
+        assert self.read_cfg(list, "dflash_config->selected_prefix_feature_layers", []) \
+            == list(range(1, self.num_hidden_layers + 1)), "DSpine: a bridge write after every draft layer is required"
+        assert self.head_topk & (self.head_topk - 1) == 0 and 2 <= self.head_topk <= 64, \
+            "DSpine head_topk must be a power of two in [2, 64]"
+        assert self.block_size >= 2, "DSpine block_size must be at least 2"
+
+
+class DSpineBlock(_DSpineTransformerBlock):
+    """A plain DFlash TransformerBlock whose output goes through the bridge write of its layer. DSpineModel re-classes the
+    blocks DFlashModel built (no new constructor, so every key, qmap and loader stays exactly the DFlash one)."""
+
+    @override
+    def forward(self, x: torch.Tensor, params: dict, out_dtype: torch.dtype | None = None) -> torch.Tensor:
+        x = _DSpineTransformerBlock.forward(self, x, params, out_dtype = torch.float)
+        x = self.dspine_bridge.write(self.dspine_layer, x.float(), params)
+        return _dspine_to2(x, out_dtype, torch.float)
+
+
+class DSpineModel(DFlashModel):
+    config_class = DSpineConfig
+
+    def __init__(self, config: DSpineConfig, swa_full: bool = False, **kwargs):
+        super().__init__(config, swa_full = swa_full, **kwargs)
+        self.bridge = DSpineBridge(
+            config = config,
+            key = "selected_prefix_bridge",
+            hidden_size = config.hidden_size,
+            vocab_size = config.vocab_size,
+            num_layers = config.num_hidden_layers,
+            code_size = config.bridge_code_size,
+            rank = config.bridge_rank,
+            eps = config.bridge_eps,
+            norm_eps = config.rms_norm_eps,
+        )
+        layer = 0
+        for m in self.modules:
+            if isinstance(m, _DSpineTransformerBlock):
+                m.__class__ = DSpineBlock
+                m.dspine_bridge = self.bridge
+                m.dspine_layer = layer
+                layer += 1
+        assert layer == config.num_hidden_layers, "DSpine: did not find one block per draft layer"
+        # Like DFlash2Selector: identity in the walk, part of the list so load / autosplit / compile see its tensors
+        self.modules += [self.bridge]
+        self.caps.update({"default_draft_size": config.block_size - 1})
+
+    def attach_to(self, target):
+        if target.config.vocab_size != self.config.vocab_size:
+            raise ValueError(f"DSpine vocabulary size {self.config.vocab_size} does not match target {target.config.vocab_size}")
+        if target.config.hidden_size != self.config.hidden_size:
+            raise ValueError(f"DSpine hidden size {self.config.hidden_size} does not match target {target.config.hidden_size}")
+        if not 0 <= self.config.mask_token_id < target.config.vocab_size:
+            raise ValueError("DSpine mask_token_id is outside the target vocabulary")
+        if target.logit_layer_idx is None:
+            raise ValueError("DSpine target has no compatible LM head")
+        if any(not 0 <= i < target.config.num_hidden_layers for i in self.config.target_layer_ids):
+            raise ValueError("DSpine target_layer_ids contains a layer outside the target model")
+        if getattr(target, "loaded_tp", False):
+            raise NotImplementedError("DSpine does not support tensor-parallel targets yet")
+        super().attach_to(target)
+
+    def sample_from_state(self, state: torch.Tensor, params: dict) -> torch.Tensor:
+        """state [bsz, block, H] (draft output after the final norm). Returns ids [bsz, block] = [anchor, path...]; the
+        generator crops the anchor. Greedy proposal: the verifier still samples normally and accepts exact matches, so the
+        output is lossless at any temperature."""
+        target = self.attached_model()
+        dev = self.bridge.device
+        w = self.bridge.w
+        stash = params["dspine_stash"]
+        anchors = get_for_device(params, "dspine_anchor_ids", dev).reshape(-1)
+        lm = target.modules[target.logit_layer_idx]
+        logits = lm.forward(lm.prepare_for_device(state.half(), params), params)
+        logits = to_device(logits[:, 1:, :target.config.vocab_size], dev)
+        cand = dspine_topk_ascending(logits.float(), self.config.head_topk)                    # [bsz, T-1, K]
+        bsz, rows, k = cand.shape
+        cols = torch.empty((w.hidden, bsz * rows * k), dtype = torch.half, device = lm.device)
+        lm.inner.reconstruct_columns(cand.reshape(-1).to(lm.device), cols)                    # head rows of the candidates
+        head_rows = to_device(cols.t().reshape(bsz, rows, k, w.hidden), dev)
+        table = dspine_refine_table(stash["raw"], stash["rms"], stash["q"], anchors, cand, head_rows, w, self.bridge.norm_eps)
+        path = dspine_greedy_chain(table, cand)
+        return torch.cat([anchors.view(bsz, 1).to(path.dtype), path], dim = 1)
+
+    @override
+    def prepare_inputs(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:
+        assert input_ids.shape[-1] == 1, "DSpine expects one verified anchor token per draft block"
+        params["dspine_anchor_ids"] = input_ids
+        params.pop("dspine_stash", None)
+        return super().prepare_inputs(input_ids, params)
+
+    @classmethod
+    @override
+    def get_additional_compiled_tensors(cls, config: DSpineConfig) -> dict:
+        # hidden_norm (base class) and the whole bridge: raw bf16 tensors outside any Linear, copied as they are
+        tensors = dict(super().get_additional_compiled_tensors(config))
+        tensors.update(config.stc.list_tensors(prefix = "selected_prefix_bridge"))
+        return tensors
