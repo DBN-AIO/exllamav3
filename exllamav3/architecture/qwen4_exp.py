@@ -18,6 +18,9 @@ from ..modules import (
     ExpandStreams,
     GatedResidual,
     PLELayer,
+    LoopAdapterSpec,
+    LoopEntry,
+    LoopMixer,
 )
 from ..modules.gated_rmsnorm import GatedRMSNorm
 from ..modules.qsa_indexer import QSAIndexer
@@ -80,6 +83,41 @@ def read_qwen4_config(config: Config, text_cfg: str | None, indexer_defaults: di
             config.vision_end_token_id = config.read_cfg(int, "vision_end_token_id", 248054)
 
 
+def set_qwen4_loop(config, adapter: str | None = None, passes: int | None = None):
+    """
+    Run the core layers of the model T times with a loop adapter (recurrent depth, see modules/loop_adapter.py).
+    Must be called before the model is created. Without an adapter directory (kwarg loop_adapter, or the
+    EXL3_LOOP_ADAPTER environment variable) the model is unchanged.
+
+    :param adapter:
+        Directory holding loop_adapter_mlx.json + loop_adapter_mlx.safetensors, or a directory holding
+        default_t{T} (or mlx/default_t{T}) subdirectories of them
+
+    :param passes:
+        Number of passes T (EXL3_LOOP_PASSES, else the adapter's own count). The adapter's per-pass gates are
+        folded for a specific T, so it must match the adapter
+    """
+    adapter = adapter or os.environ.get("EXL3_LOOP_ADAPTER") or None
+    if passes is None and os.environ.get("EXL3_LOOP_PASSES"):
+        passes = int(os.environ["EXL3_LOOP_PASSES"])
+    config.loop_spec = None
+    if not adapter or passes == 1:
+        return
+    spec = LoopAdapterSpec(adapter, passes)
+    assert spec.hc_count == config.hc_mult and spec.hidden_size == config.hidden_size,         "Loop adapter does not match the model's streams"
+    assert 0 < spec.core_start < spec.core_end <= config.num_hidden_layers, "Loop adapter core is not inside the model"
+    assert all(spec.core_start <= i < spec.core_end for i in spec.mixer_layers)
+    # Later passes see no n-gram injection, which the adapter was trained without
+    assert all(i < spec.core_start for i in config.ple_layer_ids), "PLE layer inside the looped range"
+    assert not config.layer_map and not config.layer_map_str, "A loop adapter sets the layer map itself"
+    config.loop_spec = spec
+    config.layer_map = spec.layer_map(config.num_hidden_layers)
+
+
+def _pop_loop_kwargs(kwargs: dict) -> dict:
+    return {k: kwargs.pop(k) for k in ("loop_adapter", "loop_passes") if k in kwargs}
+
+
 def _qwen4_vision_model(directory: str, text_cfg: str | None):
     # Identical tower to Qwen3.5 (HF: the Qwen4 vision models subclass Qwen3_5MoeVisionModel with no changes;
     # no deepstack). Text-only checkpoints (converted dirs without a transplanted tower) are detected by the
@@ -101,6 +139,7 @@ class Qwen4ExpConfig(Qwen3_5VLMoeBaseConfig):
         directory: str,
         **kwargs,
     ):
+        loop = _pop_loop_kwargs(kwargs)
         super().__init__(
             directory,
             self.text_cfg,
@@ -110,6 +149,7 @@ class Qwen4ExpConfig(Qwen3_5VLMoeBaseConfig):
             **kwargs
         )
         read_qwen4_config(self, self.text_cfg, self.indexer_defaults)
+        set_qwen4_loop(self, loop.get("loop_adapter"), loop.get("loop_passes"))
 
     @classmethod
     def text_model(cls):
@@ -145,6 +185,7 @@ class Qwen4VLConfig(Qwen3_5VLBaseConfig):
         directory: str,
         **kwargs,
     ):
+        loop = _pop_loop_kwargs(kwargs)
         super().__init__(
             directory,
             self.text_cfg,
@@ -155,6 +196,7 @@ class Qwen4VLConfig(Qwen3_5VLBaseConfig):
         )
         assert not self.mtp_use_dedicated_embeddings, "MTP dedicated embeddings not currently supported"
         read_qwen4_config(self, self.text_cfg, self.indexer_defaults)
+        set_qwen4_loop(self, loop.get("loop_adapter"), loop.get("loop_passes"))
 
     @classmethod
     def text_model(cls):
@@ -386,6 +428,18 @@ class Qwen4ExpModel(Model):
             ]
 
         self.last_kv_module_idx = len(self.modules) - 1
+
+        # Loop adapter: hooks in front of the first core block (entry) and the mixer blocks
+        spec = getattr(config, "loop_spec", None)
+        if spec is not None:
+            blocks = {m.layer_idx: m for m in self.modules if isinstance(m, TransformerBlock)}
+            b = blocks[spec.core_start]
+            b.pre = LoopEntry(config, f"{b.key}.loop_entry", spec)
+            b.modules.insert(0, b.pre)
+            for i in spec.mixer_layers:
+                b = blocks[i]
+                b.pre = LoopMixer(config, f"{b.key}.loop_mixer", spec, i)
+                b.modules.insert(0, b.pre)
 
         # No final model norm: the combine-less mixer collapses the stream stack
         self.modules += [

@@ -18,6 +18,7 @@ from .attn_residual import AttnResidual, ExpandBlockStates, MessageGate
 from .gated_rmsnorm import GatedRMSNorm
 from .hyperconnections import HyperConnection, ExpandStreams, HyperHead, GatedResidual
 from .transformer import TransformerBlock, ParallelDecoderBlock
+from .loop_adapter import LoopAdapterSpec, LoopEntry, LoopMixer
 from .conv import Conv
 from .pos_embedding import PosEmbedding
 from .pixel_unshuffle import PixelUnshuffle

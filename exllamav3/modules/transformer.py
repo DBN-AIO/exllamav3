@@ -28,11 +28,14 @@ class TransformerBlock(Module):
         key_mlp_resid_scalar: str | None = None,
         qmap: str | None = None,
         qbits_key: str = "bits",
-        out_dtype: torch.dtype = None
+        out_dtype: torch.dtype = None,
+        pre: Module | None = None,
     ):
         super().__init__(config, key, None)
 
         self.layer_idx = layer_idx
+        # Module run on the stream entering the block (e.g. the entry of a looped layer range, see loop_adapter)
+        self.pre = pre
         self.attn_norm = attn_norm
         self.attn = attn
         self.attn_post_norm = attn_post_norm
@@ -62,6 +65,7 @@ class TransformerBlock(Module):
             )), \
                 "hyperconnections cannot combine with residual scalars"
 
+        self.register_submodule(self.pre)
         self.register_submodule(self.attn_hc)
         self.register_submodule(self.attn_norm)
         self.register_submodule(self.attn)
@@ -147,6 +151,9 @@ class TransformerBlock(Module):
         params: dict,
         out_dtype: torch.dtype | None = None
     ) -> torch.Tensor:
+
+        if self.pre is not None:
+            x = self.pre.forward(x, params)
 
         # Layers whose output state a drafter reads: layer indexes (the first instance), or (layer, instance)
         # pairs on models that run layers more than once

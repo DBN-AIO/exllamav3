@@ -89,6 +89,8 @@ def add_args(
     parser.add_argument("-nw", "--no_warmup", action = "store_true", help = "Skip the post-load warmup (kernel compilation, GEMM autotuning and graph workspaces are then paid on the first requests instead)")
 
     parser.add_argument("-layer_map", "--layer_map", type = str, help = "RYS layer map as a list of ints or (inclusive) ranges, example: 0..15,11..31 (repeats layers 11 through 15 once)", default = None)
+    parser.add_argument("-loop_adapter", "--loop_adapter", type = str, help = "Qwen4: directory of a loop adapter (loop_adapter_mlx.json + .safetensors, or default_tN subdirectories). Runs the adapter's core layers several times (recurrent depth)", default = None)
+    parser.add_argument("-loop_passes", "--loop_passes", type = int, help = "Qwen4: number of passes through the loop core, must match the adapter (default: the adapter's own)", default = None)
 
 
     if add_sampling_args:
@@ -220,7 +222,12 @@ def init(
         use_mtp = False
 
     # Config
-    config = Config.from_directory(args.model_dir, layer_map = args.layer_map)
+    loop_kwargs = {}
+    if getattr(args, "loop_adapter", None):
+        loop_kwargs["loop_adapter"] = args.loop_adapter
+    if getattr(args, "loop_passes", None):
+        loop_kwargs["loop_passes"] = args.loop_passes
+    config = Config.from_directory(args.model_dir, layer_map = args.layer_map, **loop_kwargs)
     if getattr(args, "moe_cpu_offload", 0):
         assert not args.tensor_parallel, "--moe_cpu_offload currently requires layer-split mode"
         config.infer_params.moe_cpu_offload = args.moe_cpu_offload
