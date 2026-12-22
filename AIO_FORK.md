@@ -11,9 +11,9 @@ This is DBN-AIO's fork of [turboderp-org/exllamav3](https://github.com/turboderp
 | License | MIT, the same as upstream. `LICENSE` is unchanged: "Copyright (c) 2025 Turboderp". Our changes are offered under the same license. |
 | `master` | A copy of upstream `master`. We do not commit to it. |
 | `aio-main` | `master` plus this file and a note at the top of `README.md`. It is at upstream commit `1a572759` ("Update build actions/setup.py (link cublasLt on Windows)"), version 1.7.0. It has no code changes. |
-| `aio/*` branches | Our patches, one small commit each, on top of an upstream release (table below) |
+| `aio/*` branches | Our patches: one commit each on top of an upstream release (table below), plus `aio/qwen4-loop` on upstream `dev` |
 
-We do not maintain a long-running fork of the code. Each patch branch is a single commit on one upstream release, so it is easy to read, easy to re-apply to the next release, and easy to drop when upstream does the same thing.
+We do not maintain a long-running fork of the code. Each patch branch in the table below is a single commit on one upstream release (the exception is `aio/qwen4-loop`, described further down: two commits on upstream `dev`), so it is easy to read, easy to re-apply to the next release, and easy to drop when upstream does the same thing.
 
 ## Branches
 
@@ -90,7 +90,7 @@ Setup, limits and results: **[doc/aio/QWEN4_LOOPING.md](doc/aio/QWEN4_LOOPING.md
 
 ## Moving a patch to a new release
 
-Each patch is one commit, so to carry it forward, make a branch from the new upstream tag and `git cherry-pick` the commit from the closest `aio/*` branch. If it does not apply cleanly, the code it patches has changed upstream and the patch needs a fresh look. When a release does the same thing, stop carrying the patch.
+Each patch in the branch table is one commit, so to carry it forward, make a branch from the new upstream tag and `git cherry-pick` the commit from the closest `aio/*` branch. If it does not apply cleanly, the code it patches has changed upstream and the patch needs a fresh look. When a release does the same thing, stop carrying the patch.
 
 ## Credit
 
